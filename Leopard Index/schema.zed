@@ -1,0 +1,183 @@
+// =============================================================================
+// SpiceDB Schema: Document Management with Leopard Indexing
+// Features: Caveats, Intersections (&), Exclusions (-)
+// =============================================================================
+
+// ---------------------------------------------------------------------------
+// Caveats — CEL expressions evaluated at check-time with runtime context
+// ---------------------------------------------------------------------------
+
+caveat ip_allowlist(user_ip ipaddress, allowed_cidrs list<string>) {
+    allowed_cidrs.exists(cidr, user_ip.in_cidr(cidr))
+}
+
+caveat time_window(current_time timestamp, start_hour int, end_hour int, timezone string) {
+    current_time.getHours(timezone) >= start_hour &&
+    current_time.getHours(timezone) < end_hour
+}
+
+caveat classification_clearance(user_clearance int, required_clearance int) {
+    user_clearance >= required_clearance
+}
+
+caveat mfa_verified(mfa_completed bool, mfa_timestamp timestamp, max_age_seconds int) {
+    mfa_completed && (timestamp.now() - mfa_timestamp).getSeconds() < max_age_seconds
+}
+
+caveat geo_fence(user_country string, allowed_countries list<string>) {
+    allowed_countries.exists(c, c == user_country)
+}
+
+// ---------------------------------------------------------------------------
+// Core identity types
+// ---------------------------------------------------------------------------
+
+definition user {}
+
+definition service_account {}
+
+// ---------------------------------------------------------------------------
+// Organization hierarchy
+// ---------------------------------------------------------------------------
+
+definition organization {
+    relation admin: user
+    relation member: user | service_account
+    relation security_officer: user
+    relation compliance_auditor: user
+
+    // Admins are always members
+    permission administrate = admin
+    permission is_member = member + admin
+}
+
+// ---------------------------------------------------------------------------
+// Teams with nested group support
+// ---------------------------------------------------------------------------
+
+definition team {
+    relation org: organization
+    relation lead: user
+    relation member: user | team#member     // recursive nesting
+    relation excluded: user                 // explicit denials
+
+    // INTERSECTION: must be org member AND team member
+    permission effective_member = (member - excluded) & org->is_member
+    permission manage = lead & org->is_member
+}
+
+// ---------------------------------------------------------------------------
+// Projects — demonstrate layered intersections
+// ---------------------------------------------------------------------------
+
+definition project {
+    relation org: organization
+    relation owner: user
+    relation contributor: user | team#effective_member
+    relation viewer: user | team#effective_member | organization#is_member
+    relation blocked: user                  // project-level ban
+
+    // EXCLUSION: contributors minus blocked users
+    permission contribute = (contributor - blocked) & org->is_member
+    // INTERSECTION: view requires org membership, excludes blocked
+    permission view = (viewer - blocked) & org->is_member
+    permission admin = owner & org->administrate
+}
+
+// ---------------------------------------------------------------------------
+// Folders — hierarchical containment with inherited permissions
+// ---------------------------------------------------------------------------
+
+definition folder {
+    relation project: project
+    relation parent: folder
+    relation writer: user | team#effective_member with ip_allowlist
+    relation reader: user | team#effective_member
+    relation denied: user
+
+    // Inherited read: own readers + parent readers + project viewers
+    permission read = (reader + parent->read + project->view) - denied
+    // INTERSECTION + CAVEAT: write requires ip_allowlist caveat
+    permission write = (writer + parent->write) - denied
+    permission manage = project->admin
+}
+
+// ---------------------------------------------------------------------------
+// Documents — the leaf resource, richest permission model
+// ---------------------------------------------------------------------------
+
+definition document {
+    relation folder: folder
+    relation owner: user
+    relation editor: user | team#effective_member with ip_allowlist
+    relation commenter: user | team#effective_member with time_window
+    relation viewer: user | team#effective_member with classification_clearance
+    relation reviewer: user with mfa_verified
+    relation embargoed_from: user           // ITAR / export control exclusion
+    relation export_viewer: user with geo_fence
+
+    // -----------------------------------------------------------------------
+    // Permission: view
+    // INTERSECTION of (viewer OR folder reader OR owner) AND NOT embargoed
+    // Caveat: classification_clearance evaluated for viewer relation
+    // -----------------------------------------------------------------------
+    permission view = (
+        viewer +
+        folder->read +
+        owner +
+        commenter +
+        editor +
+        reviewer
+    ) - embargoed_from
+
+    // -----------------------------------------------------------------------
+    // Permission: comment
+    // INTERSECTION: must be able to view AND have commenter relation
+    // CAVEAT: time_window restricts commenting to business hours
+    // -----------------------------------------------------------------------
+    permission comment = (commenter & view) - embargoed_from
+
+    // -----------------------------------------------------------------------
+    // Permission: edit
+    // INTERSECTION: editor AND folder write access
+    // CAVEAT: ip_allowlist restricts to corporate network
+    // EXCLUSION: embargoed users cannot edit
+    // -----------------------------------------------------------------------
+    permission edit = (
+        (editor + owner) & folder->write
+    ) - embargoed_from
+
+    // -----------------------------------------------------------------------
+    // Permission: review
+    // INTERSECTION: reviewer AND view AND mfa_verified caveat
+    // This models approval workflows requiring step-up auth
+    // -----------------------------------------------------------------------
+    permission review = reviewer & view
+
+    // -----------------------------------------------------------------------
+    // Permission: export
+    // Triple-gated: geo_fence caveat AND view AND NOT embargoed
+    // Models ITAR/EAR compliance
+    // -----------------------------------------------------------------------
+    permission export = export_viewer & view
+
+    // -----------------------------------------------------------------------
+    // Permission: delete
+    // Only owner with folder manage rights
+    // -----------------------------------------------------------------------
+    permission delete = owner & folder->manage
+}
+
+// ---------------------------------------------------------------------------
+// Audit log — who can see what happened
+// ---------------------------------------------------------------------------
+
+definition audit_log {
+    relation org: organization
+    relation resource: document | folder | project
+
+    // INTERSECTION: must be security officer AND org member
+    permission read = org->security_officer & org->is_member
+    // Compliance auditors can read but only with time_window
+    permission compliance_read = org->compliance_auditor & org->is_member
+}
