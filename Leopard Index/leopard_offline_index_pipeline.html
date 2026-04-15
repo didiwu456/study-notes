@@ -1,0 +1,142 @@
+<h2 class="sr-only">Interactive stepper showing the offline Leopard index build pipeline with namespace sharding, roaring bitmaps, changelog delta application, and atomic Redis swap</h2>
+<style>
+.phase{display:none}.phase.visible{display:block}
+.pill-bar{display:flex;gap:6px;margin:0 0 1.25rem;flex-wrap:wrap}
+.pill{padding:4px 12px;border-radius:var(--border-radius-md);font-size:12px;cursor:pointer;border:0.5px solid var(--color-border-secondary);background:transparent;color:var(--color-text-secondary);transition:all .15s}
+.pill.active{background:var(--color-background-info);color:var(--color-text-info);border-color:transparent}
+.pill.done{background:var(--color-background-secondary);color:var(--color-text-secondary);border-color:transparent}
+.card{background:var(--color-background-secondary);border-radius:var(--border-radius-lg);padding:1rem 1.25rem;margin:0.75rem 0}
+.mono{font-family:var(--font-mono);font-size:12px;color:var(--color-text-primary);line-height:1.8}
+.label{font-size:12px;color:var(--color-text-secondary);margin:0 0 4px}
+.sep{border:none;border-top:0.5px solid var(--color-border-tertiary);margin:12px 0}
+.flow-step{display:flex;gap:12px;align-items:flex-start;margin:8px 0}
+.flow-num{width:22px;height:22px;border-radius:50%;background:var(--color-background-info);color:var(--color-text-info);display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:500;flex-shrink:0;margin-top:2px}
+.flow-text{font-size:14px;color:var(--color-text-primary);line-height:1.6}
+.badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:var(--border-radius-md)}
+.b-g2g{background:#E1F5EE;color:#085041}
+.b-m2g{background:#EEEDFE;color:#3C3489}
+.b-redis{background:#FCEBEB;color:#791F1F}
+.b-delta{background:#FAEEDA;color:#633806}
+.b-snap{background:#E6F1FB;color:#0C447C}
+.b-shard{background:#FAECE7;color:#712B13}
+.nav-btns{display:flex;gap:8px;margin:1rem 0 0}
+@media(prefers-color-scheme:dark){
+.b-g2g{background:#04342C;color:#9FE1CB}
+.b-m2g{background:#26215C;color:#CECBF6}
+.b-redis{background:#501313;color:#F7C1C1}
+.b-delta{background:#412402;color:#FAC775}
+.b-snap{background:#042C53;color:#B5D4F4}
+.b-shard{background:#4A1B0C;color:#F5C4B3}
+}
+</style>
+
+<div class="pill-bar" id="pills"></div>
+
+<div class="phase visible" id="s0">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">The coordinator acquires a consistent snapshot revision from SpiceDB and immediately starts buffering the changelog from that point forward. The build runs against stale data, and the delta is applied at the end.</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">Call SpiceDB with <span class="badge b-snap">fully_consistent</span> to get ZedToken T₀.</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">Start a <span class="badge b-delta">ChangelogBuffer</span> goroutine: Watch(start_cursor=T₀). Every event is appended to an in-memory ring buffer. This runs concurrently with the build.</span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">Initialize the <span class="badge b-shard">IDAllocator</span>: maps group ObjectRefs to stable integer IDs for roaring bitmap positions. Loaded from Redis key <code>leopard:id_map:{ns}</code> or allocated fresh.</span></div>
+
+<div class="card">
+  <p class="label">State at this point</p>
+  <p class="mono">snapshot_revision = T₀<br/>changelog_buffer = [] (filling async)<br/>id_allocator = {team:eng → 1, team:platform → 2, org:acme → 3, ...}</p>
+</div>
+</div>
+
+<div class="phase" id="s1">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">Each namespace is a shard. Shards are built in parallel. For each shard, ReadRelationships streams all tuples of that namespace type at revision T₀. Tuples are classified into G2G edges and user-to-group edges.</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">For each namespace shard (e.g., <span class="badge b-shard">team</span>, <span class="badge b-shard">organization</span>), launch a builder goroutine.</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">ReadRelationships(resource_type=<code>{ns}</code>, consistency=at_least_as_fresh(T₀)). Stream all tuples.</span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">Classify each tuple: if subject has a relation suffix and subject type is also a group namespace → <span class="badge b-g2g">G2G edge</span>. Otherwise if subject is a bare user → <span class="badge b-m2g">M2G edge</span>.</span></div>
+<div class="flow-step"><span class="flow-num">4</span><span class="flow-text">Store caveats alongside each edge in a parallel CaveatMap: <code>caveat_map[{from,to}] = CaveatChain</code>.</span></div>
+
+<div class="card">
+  <p class="label">Shard "team" raw edges (example)</p>
+  <p class="mono">G2G edges:<br/>  team:platform → team:engineering<br/><br/>M2G edges:<br/>  team:engineering → user:bob<br/>  team:engineering → user:charlie<br/><br/>CaveatMap:<br/>  (team:eng, user:bob) → [] (no caveats)<br/>  (team:eng, user:eve) → [time_window{start:9,end:18}]</p>
+</div>
+</div>
+
+<div class="phase" id="s2">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">Within each shard, build the G2G roaring bitmaps. Each group gets a bitmap where set bits represent the IDs of groups it transitively contains. The transitive closure is computed via fixed-point iteration using roaring OR operations.</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">For each direct G2G edge (parent → child), set bit <code>idOf(child)</code> in <code>g2g_bitmap[parent]</code>.</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">Transitive closure loop:<br/><code>for each parent in g2g_bitmap:</code><br/><code>  for each child_id in g2g_bitmap[parent]:</code><br/><code>    g2g_bitmap[parent].Or(g2g_bitmap[child])</code><br/>Repeat until no bitmap changes. <span class="badge b-g2g">Roaring OR</span> is the inner operation.</span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">Build the reverse G2G index: for each (parent, child) pair in the forward index, set bit <code>idOf(parent)</code> in <code>g2g_rev_bitmap[child]</code>. This is the "ancestors of" index needed for incremental updates.</span></div>
+<div class="flow-step"><span class="flow-num">4</span><span class="flow-text">Compose caveat chains through transitive paths: if A→B has [C1] and B→D has [C2], then A→D gets [C1,C2]. Store in <code>caveat_map[(A,D)]</code>.</span></div>
+
+<div class="card">
+  <p class="label">Roaring bitmaps after closure (shard "team")</p>
+  <p class="mono">g2g_fwd[team:platform] = {bit 1} (team:eng=1)<br/>g2g_fwd[team:eng]      = {} (no nested groups)<br/><br/>g2g_rev[team:eng]      = {bit 2} (team:platform=2)<br/>g2g_rev[team:platform] = {} (no parents)</p>
+</div>
+</div>
+
+<div class="phase" id="s3">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">After all namespace shards finish their G2G builds, M2G bitmaps are derived by joining each user's direct group edges with the G2G reverse index. This stage must wait for all G2G shards to complete since a user in shard "team" may need ancestor data from shard "organization".</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">Barrier: wait for all G2G shard builds to complete. Merge G2G bitmaps from all shards into a unified cross-namespace G2G index.</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">For each user U with direct edges to groups [G₁, G₂, ...]:<br/><code>m2g_bitmap[U] = new RoaringBitmap()</code><br/><code>for each Gᵢ:</code><br/><code>  m2g_bitmap[U].Add(idOf(Gᵢ))</code><br/><code>  m2g_bitmap[U].Or(g2g_rev[Gᵢ])</code></span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">For caveated memberships, build a parallel <code>m2g_caveat_map[U][groupID] = CaveatChain</code>. Chains compose through G2G: if U→G has [C1] and G2G says G is in P with [C2], then M2G[U][P] = [C2, C1].</span></div>
+
+<div class="card">
+  <p class="label">M2G bitmaps after join</p>
+  <p class="mono">m2g[user:bob]     = {1, 2, 3} (eng=1, platform=2, org=3)<br/>m2g[user:charlie] = {1, 2, 3}<br/>m2g[user:alice]   = {3}        (org=3 only)<br/><br/>m2g_caveats[user:eve][1] = [time_window{...}]<br/>m2g_caveats[user:eve][2] = [time_window{...}] (composed via G2G)</p>
+</div>
+</div>
+
+<div class="phase" id="s4">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">While the build was running, the ChangelogBuffer has been accumulating events from T₀ onward. Now we drain the buffer and apply each event as an incremental update to the freshly-built bitmaps — the same logic the live updater uses, but against the shadow copy.</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">Stop the ChangelogBuffer. Record its final revision as T₁. The buffer contains all events in [T₀, T₁].</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">For each event in the buffer, apply the incremental update logic:<br/>  <span class="badge b-m2g">User→Group</span>: flip bit in M2G bitmap, update caveat map.<br/>  <span class="badge b-g2g">Group→Group</span>: update G2G bitmaps, recompute affected M2G rows.</span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">The shadow index is now consistent at revision T₁ — it reflects the snapshot state plus all changes that occurred during the build.</span></div>
+
+<div class="card">
+  <p class="label">Delta application example</p>
+  <p class="mono">ChangelogBuffer contents (T₀ → T₁):<br/>  TOUCH team:eng#member@user:dave<br/>  DELETE team:platform#excluded@user:charlie<br/><br/>Applied:<br/>  m2g[user:dave].Add(1)  // eng=1<br/>  m2g[user:dave].Or(g2g_rev[eng])  // add platform=2, org=3</p>
+</div>
+</div>
+
+<div class="phase" id="s5">
+<p style="font-size:14px;color:var(--color-text-secondary);margin:0 0 12px;line-height:1.6">Serialize all bitmaps and caveat maps to Redis shadow keys. Each shard gets its own key prefix. Then atomically swap shadow keys to live keys using RENAME, so readers never see a partial index.</p>
+
+<div class="flow-step"><span class="flow-num">1</span><span class="flow-text">Serialize each roaring bitmap to its portable binary format. Write to Redis shadow keys under a build-specific prefix.</span></div>
+<div class="flow-step"><span class="flow-num">2</span><span class="flow-text">Write caveat maps as MessagePack blobs alongside the bitmaps.</span></div>
+<div class="flow-step"><span class="flow-num">3</span><span class="flow-text">Execute a Redis pipeline (MULTI/EXEC) of RENAME commands to atomically swap all shadow keys to live keys. Readers see either all-old or all-new — never a mix.</span></div>
+<div class="flow-step"><span class="flow-num">4</span><span class="flow-text">Signal the live IncrementalUpdater to start watching from revision T₁.</span></div>
+
+<div class="card">
+  <p class="label">Redis key layout</p>
+  <p class="mono">Shadow keys (during build):<br/>  leopard:shadow:{build_id}:g2g:fwd:{ns}:{groupID} → roaring bytes<br/>  leopard:shadow:{build_id}:g2g:rev:{ns}:{groupID} → roaring bytes<br/>  leopard:shadow:{build_id}:m2g:{ns}:{userID}       → roaring bytes<br/>  leopard:shadow:{build_id}:caveats:{ns}:{entityID}  → msgpack bytes<br/>  leopard:shadow:{build_id}:id_map:{ns}              → msgpack bytes<br/><br/>Atomic swap (MULTI/EXEC):<br/>  RENAME leopard:shadow:{bid}:g2g:fwd:team:1  leopard:live:g2g:fwd:team:1<br/>  RENAME leopard:shadow:{bid}:g2g:rev:team:1  leopard:live:g2g:rev:team:1<br/>  RENAME leopard:shadow:{bid}:m2g:team:bob    leopard:live:m2g:team:bob<br/>  ...<br/>  SET leopard:revision T₁<br/>  EXEC<br/><br/>Live keys (after swap):<br/>  leopard:live:g2g:fwd:{ns}:{groupID}<br/>  leopard:live:g2g:rev:{ns}:{groupID}<br/>  leopard:live:m2g:{ns}:{userID}<br/>  leopard:live:caveats:{ns}:{entityID}<br/>  leopard:live:id_map:{ns}<br/>  leopard:revision → T₁</p>
+</div>
+</div>
+
+<script>
+const labels = [
+  '1. Snapshot + buffer',
+  '2. Shard + classify',
+  '3. G2G closure',
+  '4. M2G derivation',
+  '5. Delta apply',
+  '6. Redis swap'
+];
+let step = 0;
+const bar = document.getElementById('pills');
+labels.forEach((l,i) => {
+  const p = document.createElement('span');
+  p.className = 'pill' + (i===0?' active':'');
+  p.textContent = l;
+  p.onclick = () => goStep(i);
+  bar.appendChild(p);
+});
+
+function goStep(n) {
+  step = n;
+  document.querySelectorAll('.phase').forEach((el,i) => el.classList.toggle('visible', i===step));
+  document.querySelectorAll('.pill').forEach((el,i) => {
+    el.className = 'pill' + (i===step?' active':i<step?' done':'');
+  });
+}
+</script>
