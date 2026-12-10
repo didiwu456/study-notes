@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Draft v3 (for review) |
+| **Status** | Draft v4 (for review) |
 | **Last updated** | 2026-12-10 |
 | **Scope** | Phase 1 (Check), Phase 2 (List APIs), Phase 3 (deep hierarchy) |
 | **Language** | ASD-STE100 Simplified Technical English |
@@ -33,8 +33,9 @@
 
 ## 0. Summary
 
-- **Source of truth.** PostgreSQL in the central cluster keeps all permission data. Each change writes a row and an outbox event in the same transaction. A CDC tool reads the outbox and writes the events to a durable, ordered log.
+- **Source of truth.** PostgreSQL in the central cluster keeps all permission data. Each operation writes its rows and one outbox event in the same transaction. One event records one operation, not one row. A CDC tool reads only the outbox and writes the events to a durable, ordered log.
 - **Read model.** A central projector reads the log. It builds a precomputed index of roaring bitmaps [2][3][4] in Redis. This index follows the Leopard design from Zanzibar [1]. An applier at each edge reads the same log and writes the index to the edge Redis cluster.
+- **Large updates.** The log sends one small message for each operation. The message contains the changed IDs as a compressed bitmap. When the bitmap is large, the message contains only a reference, and the edge downloads the bitmap from an object store. Each edge calculates the per-user keys (for example, the user→group reverse index) locally. Thus, a change to a group of 100,000 users makes one message, not 100,000 messages (§8.5).
 - **ID dictionaries.** Roaring bitmaps contain uint32 values. A string↔uint32 dictionary gives each external ID one uint32 value.
 - **Conditions.** Each layer can have a condition: document, folder, project, grant, group and user. All conditions use a subset of CEL [11]. The subset lets the system do two things with each condition:
   1. Evaluate it for one user in microseconds (Check).
@@ -140,6 +141,7 @@ flowchart TB
     LOG --> PROJ[Central Projector<br/>calculates bitmap deltas<br/>and hierarchy indexes]
     PROJ -- writes index deltas --> LOG
     PROJ --> CR[(Central Redis Cluster<br/>full index + dictionaries)]
+    PROJ -- deltas larger than 256 KB --> OBJ[(Object store<br/>large delta blobs)]
     GIT[Policy repo: CEL conditions] -- CI: lint, test, compile --> BUN[(Policy bundles<br/>S3 / OCI)]
   end
 
@@ -150,6 +152,7 @@ flowchart TB
   end
 
   LOG -- index deltas over WAN --> EAP
+  OBJ -- download + verify SHA-256 --> EAP
   BUN -- download + verify signature --> EAS
   EAS -. "fallback: high lag or missing key" .-> CR
 ```
@@ -158,11 +161,12 @@ flowchart TB
 
 | Component | Function |
 |---|---|
-| Admin API | Validates and writes grants, memberships, containers and attribute overrides. Writes each row and its outbox event in one transaction. |
-| CDC and log | Reads the outbox and writes an ordered event stream. Partitions the stream by entity key. Keeps events long enough for an edge to replay them (for example, 7 days). Also keeps compacted snapshots. |
-| Central Projector | Changes source events into **index deltas**: bitmap add, remove and replace operations, dictionary entries, and hierarchy bitmaps. Writes the deltas to a second topic. Thus, the edges do not calculate the index again. |
+| Admin API | Validates and writes grants, memberships, containers and attribute overrides. Writes the rows and one outbox event for each operation in one transaction. A bulk operation, for example an HR sync that changes 100,000 memberships, makes one outbox event. |
+| CDC and log | Reads only the outbox table. It does not read the membership tables row by row. Writes an ordered event stream. Partitions the stream by entity key. Keeps events long enough for an edge to replay them (for example, 7 days). Also keeps compacted snapshots. |
+| Central Projector | Changes source events into **index deltas**: bitmap add, remove and replace operations, dictionary entries, and hierarchy bitmaps. Writes the deltas to a second topic. Thus, the edges do not calculate the index again. Combines all events for the same key in a short window (for example, 200 ms) into one delta. Writes deltas larger than 256 KB to the object store. |
+| Object store | Keeps large delta blobs for a limited time (for example, 7 days). The log message contains the blob URI and its SHA-256 hash. |
 | Central Redis | Keeps the full index. The system uses it to rebuild edges, as a fallback for reads, and for central services. |
-| Edge Applier | Reads the index deltas. Applies each delta one time only, in version sequence. Only one applier writes to each key (keyed partitions). |
+| Edge Applier | Reads the index deltas. Applies each delta one time only, in version sequence. Only one applier writes to each key (keyed partitions). Calculates the per-user keys locally from group and attribute deltas (§8.5). |
 | Edge AuthZ Service | A stateless service. Answers Check, BatchCheck, ListDocuments and ListUsers. Contains CEL and roaring. Keeps frequently used bitmaps in an in-process L1 cache. |
 | Policy pipeline | Lints, tests and compiles CEL conditions. Makes signed, versioned bundles. |
 
@@ -249,8 +253,9 @@ All bitmap values use the portable roaring serialization format [21]. Thus, all 
 | Key | Type | Value | Phase |
 |---|---|---|---|
 | `u:{uid}:attr` | HASH | department, employment_type, teams (CSV), status, `ver` | 1 |
-| `u:{uid}:g` | STRING (roaring) | the groups of the user (reverse of `g:*:m`) | 1 |
-| `g:{gid}:m` | STRING (roaring) | the members of the group | 1 |
+| `u:{uid}:g` | SET | the groups of the user (reverse of `g:*:m`). **The edge applier calculates this key locally. The log does not send it.** SADD and SREM make each change atomic. | 1 |
+| `g:_pending` | SET | the groups with a reverse-index update that is not complete (§8.5) | 2 |
+| `g:{gid}:m` | STRING (roaring) | the members of the group. Large groups use chunked keys `g:{gid}:m:{uid >> 16}` (§4.4). | 1 |
 | `g:{gid}:meta` | HASH | gate condition, `ver` | 1 |
 | `n:{nid}:gr:{action}` | HASH | `gid → edge_condition` (the grants on the node) | 1 |
 | `n:{nid}:meta` | HASH | gate condition, parent, kind, `ver` | 1 |
@@ -344,20 +349,22 @@ All APIs give back `rev`, which is the offset of the edge watermark. All APIs ac
 ```text
 Check(user, action, doc, ctx):
   uid, did   := dictionary lookups (L1 cache)
-  pipeline (2 round trips or fewer, parallel across slots):
+  pipeline (3 round trips or fewer, parallel across slots):
      attrs     := HGETALL u:{uid}:attr
-     ugroups   := GET u:{uid}:g                     # roaring
      path      := [did] (+ GET n:{did}:anc in phase 3)
      grants    := HGETALL n:{x}:gr:{action}  for x in path
      gates     := HGET n:{x}:meta gate      for x in path
-  if any deny grant ∩ ugroups ≠ ∅: DENY
+     member(g) := uid ∈ GET g:{gid}:m:{uid >> 16}  for each gid in grants   # one chunk, ≤ 8 KB
+  if any deny grant gid has member(gid): DENY
   for each gate g on path:            if !cel(g, attrs, ctx): DENY
-  for (gid, edgeCond) in grants where gid ∈ ugroups:
+  for (gid, edgeCond) in grants where member(gid):
        if cel(edgeCond, attrs, ctx) && cel(groupGate(gid), attrs, ctx): ALLOW
   DENY                                  # deny when any key is missing
 ```
 
-Cost: two parallel Redis round trips (approximately 0.5 to 1.5 ms in the same availability zone), plus some CEL evaluations (microseconds). The same pipeline reads the group gates.
+Cost: two or three parallel Redis round trips (approximately 0.5 to 2 ms in the same availability zone), plus some CEL evaluations (microseconds). The same pipeline reads the group gates.
+
+Check uses only the forward index `g:{gid}:m`. It does not use the reverse index `u:{uid}:g`. Thus, a group change has effect at once when the applier writes the group bitmap. Check reads only the one chunk that contains the user ID. Thus, a large group does not make Check slower.
 
 ### 6.2 BatchCheck
 
@@ -370,7 +377,8 @@ The key method is **condition-partitioned bitmaps**. Each group has one document
 ```text
 ListDocuments(user, action, ctx, cursor, limit):
   attrs   := HGETALL u:{uid}:attr
-  groups  := GET u:{uid}:g
+  cands   := SMEMBERS u:{uid}:g ∪ SMEMBERS g:_pending
+  groups  := { gid in cands : uid ∈ GET g:{gid}:m:{uid >> 16} }   # forward index decides
   allow   := ∅
   for gid in groups:                                   # pipelined
      if !cel(groupGate(gid), attrs, ctx): continue
@@ -385,6 +393,7 @@ ListDocuments(user, action, ctx, cursor, limit):
   return hydrate(page with dictionary i2s HMGET), nextCursor = last id + rev
 ```
 
+- **Reverse-index safety.** The reverse index `u:{uid}:g` only gives candidate groups. The forward index decides each membership. A removal that the applier did not apply yet cannot give access. An addition that the applier did not apply yet is in `g:_pending`. Thus, the result is correct during a large update (§8.5).
 - **Complexity.** The cost is O(|groups| × |conditions for each group|) bitmap unions, plus O(|gate conditions|) CEL evaluations and set differences. A roaring union or difference on millions of IDs takes microseconds to milliseconds [2][3][4].
 - **Cache.** The L1 cache keeps the final `allow` bitmap. The cache key is `(uid, action, ctx-hash, rev, policy_version)`. Thus, pages 2 to N cost only O(limit).
 - **Search.** A search system can use the result in two ways. It can find its candidate IDs in the bitmap (post-filter). For very large results, it can use the bitmap as a filter before the search. SpiceDB describes the same choice for list endpoints [17].
@@ -444,8 +453,10 @@ A document set for each user causes too many writes. For example, one new docume
 
 | Write | Keys that change |
 |---|---|
-| A user joins or leaves a group | `g:{gid}:m`, `u:{uid}:g` (2 keys) |
-| A user attribute changes | `u:{uid}:attr`, plus some `a:*` bitmaps |
+| A user joins or leaves a group | `g:{gid}:m` in the log. Each edge updates `u:{uid}:g` locally. |
+| An HR sync adds 100,000 users to one group | One outbox event. One `g:{gid}:m` delta in the log (a compressed bitmap). Each edge updates 100,000 `u:{uid}:g` keys locally (§8.5). |
+| A user attribute changes | `a:*` bitmap deltas in the log. Each edge updates `u:{uid}:attr` locally. |
+| A reorganization changes the department of 50,000 users | One outbox event. Two `a:dept:*` deltas in the log (remove from the old value, add to the new value). Each edge updates 50,000 `u:{uid}:attr` keys locally. |
 | A user creates a document in a folder | `desc` of each ancestor, plus `g:*:d:*` of each group with a grant on these ancestors, plus the related `gate:*` keys |
 | A user moves a folder | The projector removes the subtree from the old ancestor chain and adds it to the new chain. It also updates the grant and gate bitmaps for these chains. This event is rare. The projector does it in one transaction and increases the version. |
 | An admin adds a grant on a project | One `g:{gid}:d:{action}:{cid}` ∪= `desc(project)` |
@@ -454,7 +465,7 @@ A document set for each user causes too many writes. For example, one new docume
 
 ### 7.3 Check in Phase 3
 
-`n:{did}:anc` gives the path. A typical path has 10 levels or fewer. The service reads the grants and gates of the full path in **one pipelined batch**. Thus, Check stays at two round trips.
+`n:{did}:anc` gives the path. A typical path has 10 levels or fewer. The service reads the grants and gates of the full path in **one pipelined batch**. Thus, Check stays at three round trips or fewer.
 
 An alternative method: find the document in `g:{gid}:d:{action}:{cid}` for each group of the user. The cost of this method does not depend on the path depth.
 
@@ -465,10 +476,21 @@ An alternative method: find the document in `g:{gid}:d:{action}:{cid}` for each 
 ### 8.1 Delta format
 
 ```json
-{ "key": "g:812:m", "op": "add|remove|replace|hset|hdel",
-  "ids": [10042, 10043], "chunk": 0, "ver": 99127, "rev": 55120331 }
+{ "key": "g:812:m", "op": "patch|replace|hset|hdel",
+  "add": "<base64 roaring>", "remove": "<base64 roaring>",
+  "blob": null, "ver": 99127, "rev": 55120331 }
 ```
 
+A large delta uses a blob reference in place of inline bitmaps:
+
+```json
+{ "key": "g:812:m", "op": "patch",
+  "blob": { "uri": "s3://authz-deltas/55120331/g-812-m.roaring",
+            "sha256": "9f2c…", "bytes": 1843200 },
+  "ver": 99127, "rev": 55120331 }
+```
+
+- A delta contains the changed IDs as compressed roaring bitmaps, not as a list of IDs.
 - The projector calculates each delta one time. The edges only apply deltas. They do not calculate them.
 - **One writer for each key.** The log partitions deltas by key. One applier partition at each edge owns each key. A version check protects each read-modify-write operation on a roaring value. A small Lua script compares `ver` before it does the `SET`.
 - **Idempotence.** The applier ignores a delta when `ver ≤ stored ver`.
@@ -491,6 +513,34 @@ The condition "not in the Redis team" is negative. If its update is late, a user
 3. **Safety masks.** All algorithms apply `a:_deleted` and the deny bitmaps of each action last.
 4. **Deny on missing data.** When a key or a dictionary entry is missing, the service denies the request.
 
+### 8.5 Large updates
+
+**Problem.** One operation can change many items. For example, an HR sync adds 100,000 users to one group. If the system sends one message for each changed row or each changed key, this operation sends 100,000 messages at the same time. The log and the edge appliers cannot accept this load.
+
+**Rule.** The number of log messages must depend on the number of operations. It must not depend on the number of changed users or documents.
+
+The design uses these methods:
+
+| Method | Description | Result |
+|---|---|---|
+| 1. Operation-level events | The Admin API writes one outbox event for each operation. The CDC tool reads only the outbox. It does not read the membership tables. | An HR sync of 100,000 memberships makes one event. |
+| 2. Notify, then read | The event contains only the entity and its version, for example `{group: 812, ver: 99127}`. The projector reads the current membership from Postgres and calculates one bitmap delta. | The event is small. When many events for one group occur in one window, the projector makes one delta. |
+| 3. Bitmap payloads | The delta contains the added IDs and the removed IDs as compressed roaring bitmaps. | 100,000 IDs use approximately 16 KB (dense IDs) to 200 KB (scattered IDs), not a list of 100,000 values. |
+| 4. Claim check | When a delta is larger than 256 KB, the projector writes it to the object store. The log message contains only the URI and the SHA-256 hash. The edge downloads the blob, verifies the hash and applies the delta. | Each log message stays small and below the log's maximum message size. |
+| 5. Edge-local derivation | The log does not send per-user keys (`u:{uid}:g`, `u:{uid}:attr`). Each edge applier calculates them from the group or attribute delta. It writes them in pipelined batches (for example, 1,000 keys in each batch) with a rate limit. | The 100,000 writes stay in the edge region. They do not use the log or the WAN. |
+| 6. Pending marker | Before the applier starts a reverse-index update, it adds the group to `g:_pending`. After the update is complete, it removes the group. Check uses only the forward index. ListDocuments adds the pending groups to its candidates and checks each candidate in the forward index (§6.3). | Results are correct during the update. |
+| 7. Priority | Removals go on the high-priority topic (§8.4). For a removal, the applier writes the forward index first. | Access stops when the edge writes one key. |
+
+**Message count for each operation**
+
+| Operation | Messages, one message for each key | Messages, this design |
+|---|---|---|
+| An HR sync adds 100,000 users to one group | approximately 100,001 (1 group key + 100,000 user keys) | **1** |
+| A reorganization changes the department of 50,000 users | approximately 50,002 | **1 to 3** (attribute-value deltas) |
+| A group with 100,000 members gets access to a project with 1,000,000 documents | 1 or more, by key | **1** (one `g:{gid}:d` delta; run containers make it small) |
+
+**Edge write cost.** The applier writes 100,000 small SADD or HSET operations to the edge Redis cluster. The cluster divides these writes across its shards. We estimate approximately 1 s or less. The load test in §9.3 must measure this value.
+
 ---
 
 ## 9. Performance budget and capacity
@@ -500,7 +550,7 @@ The condition "not in the Redis team" is negative. If its update is late, a user
 | Step | Budget |
 |---|---|
 | PEP → Edge AuthZ Service (gRPC, same zone or sidecar) | 0.5–1 ms |
-| Redis: 2 pipelined round trips | 1–2 ms |
+| Redis: 2–3 pipelined round trips | 1–2.5 ms |
 | CEL (compiled, some conditions) | < 0.1 ms |
 | Roaring operations and deserialization (an L1 hit costs almost 0) | < 0.3 ms |
 | Overhead | approximately 0.5 ms |
@@ -523,6 +573,7 @@ Roaring compresses approximately 2 times better than RLE formats (WAH, Concise).
 - ListDocuments for a user in 500 groups, with 200 gate conditions and 10,000,000 documents.
 - A move of a folder with 1,000,000 documents: measure projector throughput and edge lag.
 - The time to rebuild an edge from a snapshot.
+- An HR sync that adds 100,000 users to one group. Measure the number and size of log messages, the edge reverse-index update time, and the list API results during the update.
 
 ---
 
@@ -537,6 +588,8 @@ Roaring compresses approximately 2 times better than RLE formats (WAH, Concise).
 | A policy bundle has an error | Bundles are signed. The system releases each bundle to a small percentage of instances first. If the error rate or the decision differences increase, the system goes back to the previous bundle automatically. The previous bundle stays loaded. |
 | A key is corrupted or different from central | Reconciliation finds the key and replaces it (§8.2). |
 | A dictionary entry is missing | The service denies the request and records a metric. It never guesses. |
+| An edge applier stops during a reverse-index update | `g:_pending` keeps the group. When the applier starts again, it does the update again from the start. SADD and SREM are idempotent. Thus, a repeated update is safe. |
+| The object store is not available | The applier stops at the blob delta and tries again. It does not apply later deltas for the same key. The lag limit (§8.4) applies. |
 
 ---
 
@@ -624,7 +677,7 @@ Roaring compresses approximately 2 times better than RLE formats (WAH, Concise).
 | Condition language | **The indexable CEL subset** (§5.2). Named conditions in Git. |
 | Evaluator | **cel-go in the Edge AuthZ Service.** One evaluator for Check and for the list APIs. |
 | Index | **Roaring bitmaps in Redis**, Leopard style, one bitmap for each group, action and condition, plus string↔uint32 ID dictionaries |
-| Replication | Outbox → CDC → log → central projector → index-delta topic → edge appliers |
+| Replication | Outbox → CDC → log → central projector → index-delta topic → edge appliers. One event for each operation. Bitmap deltas. Claim check for large deltas. Per-user keys calculated at the edge. |
 | Consistency | `rev` tokens, `min_rev`, lag limit, deny on missing data |
 | Phase 3 | The projector adds the hierarchy to the same keys. The APIs do not change. |
 
@@ -650,9 +703,9 @@ Roaring compresses approximately 2 times better than RLE formats (WAH, Concise).
 
 | Milestone | Deliverables | Exit criteria |
 |---|---|---|
-| M1: Foundation | Postgres schema, outbox, CDC, log, ID dictionaries (no ID reuse, HASH buckets), policy pipeline (CEL lint, tests, signed bundles) | A replay makes a Redis copy that is identical, byte for byte, to central Redis |
+| M1: Foundation | Postgres schema, outbox (one event for each operation), CDC, log, object store for large deltas, ID dictionaries (no ID reuse, HASH buckets), policy pipeline (CEL lint, tests, signed bundles) | A replay makes a Redis copy that is identical, byte for byte, to central Redis |
 | M2: Phase 1 Check | Edge appliers, Edge AuthZ Service, Check and BatchCheck, lag limit, audit stream | p99 ≤ 10 ms at 3 times the peak load. In shadow mode, no unexplained decision differences from the legacy system. |
-| M3: Phase 2 list APIs | Attribute bitmaps, condition-partitioned group→document bitmaps, gate bitmaps, CEL→bitmap compiler, ListDocuments and ListUsers, pages | List p99 ≤ 25 ms. Property tests on random data: `ListUsers(d) ∋ u ⇔ Check(u,d)`. |
+| M3: Phase 2 list APIs | Edge-local reverse index with the pending marker, attribute bitmaps, condition-partitioned group→document bitmaps, gate bitmaps, CEL→bitmap compiler, ListDocuments and ListUsers, pages | List p99 ≤ 25 ms. Property tests on random data: `ListUsers(d) ∋ u ⇔ Check(u,d)`. |
 | M4: Phase 3 hierarchy | Node tree, `desc` and `anc` indexes, flattened grants and gates, document ID blocks for each project | A move of a folder with 1,000,000 documents completes in the revocation SLO |
 | M5: Hardening | Reconciliation, chaos tests (edge isolation, shard failover), runbooks | All game days pass |
 
